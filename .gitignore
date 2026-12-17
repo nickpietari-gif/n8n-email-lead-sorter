@@ -1,0 +1,18 @@
+# Local configuration (your own settings, never committed)
+config/config.json
+.env
+
+# Backups and local n8n exports (may contain IDs and personal data)
+backups/
+*.backup
+*.tgz
+local/
+
+# Python
+__pycache__/
+.venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store

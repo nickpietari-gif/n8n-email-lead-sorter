@@ -1,20 +1,20 @@
 {
-  "name": "Email Lead Sorter (Gmail + Gemini + Google Sheets)",
+  "name": "Email Lead Sorter v0.2",
   "nodes": [
     {
       "parameters": {
-        "content": "## Email Lead Sorter\n1. **Gmail Trigger** checks the inbox every 2 hours (up to 10 new emails per check).\n2. **Prepare email** cleans the email and builds the prompt.\n3. **Gemini** classifies it (lead / support / spam / other) and writes a reply draft. Answer = strict JSON.\n4. **Parse AI answer** turns JSON into table columns.\n5. **Save to Google Sheets** adds a row.\n6. If it is a **lead**, a reply **draft** is created in Gmail. A human checks and sends it.",
-        "height": 300,
-        "width": 520,
+        "content": "## Email Lead Sorter v0.2\nSettings live in **config/config.json** (model, company, languages, limits). Edit them with `python3 scripts/configure.py`. Secrets stay in n8n Credentials.\n\n1. **Gmail Trigger** checks the inbox every 2 hours.\n2. **Load config** + **Parse config** read config.json.\n3. **Prepare email** checks the config, cleans the email, builds the prompt.\n4. **Gemini** classifies it (lead / support / spam / other). Answer = strict JSON.\n5. **Parse AI answer** turns JSON into table columns.\n6. **Save to Google Sheets** adds a row.\n7. For a **lead**, a reply **draft** is created. A human checks and sends it.",
+        "height": 380,
+        "width": 560,
         "color": 5
       },
-      "id": "a0000000-0000-4000-8000-000000000000",
+      "id": "c0000000-0000-4000-8000-000000000000",
       "name": "Sticky Note",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
         -40,
-        -380
+        -460
       ]
     },
     {
@@ -35,7 +35,7 @@
         },
         "options": {}
       },
-      "id": "a0000000-0000-4000-8000-000000000001",
+      "id": "c0000000-0000-4000-8000-000000000001",
       "name": "Gmail Trigger",
       "type": "n8n-nodes-base.gmailTrigger",
       "typeVersion": 1.2,
@@ -46,13 +46,14 @@
     },
     {
       "parameters": {
-        "mode": "runOnceForEachItem",
-        "jsCode": "// 1. Берём письмо, которое пришло из Gmail Trigger\nconst mail = $json;\nconst sender = (mail.from && mail.from.value && mail.from.value[0]) || {};\nconst fromName = sender.name || '';\nconst fromEmail = sender.address || '';\nconst subject = mail.subject || '(no subject)';\n// Обрезаем длинные письма, чтобы не тратить лимит Gemini\nconst body = (mail.text || mail.snippet || '').slice(0, 4000);\n\n// 2. Инструкция для модели: роль, правила, потом само письмо\nconst prompt = `You are an assistant of a small web design studio \"Bright Pixel\".\nRead the incoming email and classify it.\nRules:\n- category: \"lead\" = a person wants to order a service or asks about price;\n  \"support\" = an existing client reports a problem;\n  \"spam\" = ads, newsletters, scams; \"other\" = everything else.\n- urgency: \"high\" if they mention a deadline within 7 days or say urgent, otherwise \"medium\" or \"low\".\n- summary: one short sentence in English.\n- client_name: the sender's name if you can find it, otherwise \"\".\n- budget: the amount of money they mention, otherwise \"\".\n- reply_draft: only for \"lead\". A polite short reply (3-5 sentences) in the SAME language as the email.\n  Thank them, ask 1-2 clarifying questions, sign as \"Bright Pixel team\". For other categories return \"\".\n\nEMAIL\nFrom: ${fromName} <${fromEmail}>\nSubject: ${subject}\nBody:\n${body}`;\n\n// 3. Тело запроса к Gemini API: просим ответ строго в формате JSON по схеме\nconst geminiBody = {\n  contents: [{ role: 'user', parts: [{ text: prompt }] }],\n  generationConfig: {\n    temperature: 0.2,\n    responseMimeType: 'application/json',\n    responseSchema: {\n      type: 'OBJECT',\n      properties: {\n        category: { type: 'STRING', enum: ['lead', 'support', 'spam', 'other'] },\n        urgency: { type: 'STRING', enum: ['low', 'medium', 'high'] },\n        summary: { type: 'STRING' },\n        client_name: { type: 'STRING' },\n        budget: { type: 'STRING' },\n        reply_draft: { type: 'STRING' }\n      },\n      required: ['category', 'urgency', 'summary', 'client_name', 'budget', 'reply_draft']\n    }\n  }\n};\n\nreturn {\n  json: {\n    thread_id: mail.threadId || '',\n    received_at: mail.date ? new Date(mail.date).toISOString() : new Date().toISOString(),\n    from_name: fromName,\n    from_email: fromEmail,\n    subject: subject,\n    gemini_body: geminiBody\n  }\n};"
+        "operation": "read",
+        "fileSelector": "/home/node/.n8n-files/config/config.json",
+        "options": {}
       },
-      "id": "a0000000-0000-4000-8000-000000000002",
-      "name": "Prepare email",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
+      "id": "c0000000-0000-4000-8000-000000000002",
+      "name": "Load config",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
       "position": [
         220,
         0
@@ -60,21 +61,51 @@
     },
     {
       "parameters": {
+        "operation": "fromJson",
+        "options": {}
+      },
+      "id": "c0000000-0000-4000-8000-000000000003",
+      "name": "Parse config",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Prepare email\n// Input: config from \"Parse config\" ($json.data) + the email from \"Gmail Trigger\".\n// Output: clean email fields + a ready request for the Gemini API.\n\nconst config = $json.data;\nconst mail = $('Gmail Trigger').item.json;\n\n// 1. Fail fast: stop with a clear message if the config is incomplete.\nconst REQUIRED = [\n  'llm.base_url', 'llm.model', 'llm.temperature', 'llm.timeout_seconds',\n  'email.max_body_chars',\n  'company.name', 'company.business_type', 'company.reply_signature',\n  'language.summary', 'language.reply',\n];\nconst getPath = (obj, path) => path.split('.').reduce((o, key) => (o == null ? undefined : o[key]), obj);\nconst missing = REQUIRED.filter((path) => getPath(config, path) === undefined || getPath(config, path) === '');\nif (missing.length > 0) {\n  throw new Error(`Config error: missing ${missing.join(', ')}. Run: python3 scripts/configure.py`);\n}\n\n// 2. Take only the email fields we need.\nconst sender = (mail.from && mail.from.value && mail.from.value[0]) || {};\nconst fromName = sender.name || '';\nconst fromEmail = sender.address || '';\nconst subject = mail.subject || '(no subject)';\n// Long emails waste the AI quota and confuse the model.\nconst body = (mail.text || mail.snippet || '').slice(0, config.email.max_body_chars);\n\n// 3. Build the prompt from the config: role, rules, then the email.\nconst company = config.company;\nconst replyLanguage = config.language.reply === 'auto'\n  ? 'in the SAME language as the email'\n  : `in ${config.language.reply}`;\n\nconst prompt = `You are an assistant of \"${company.name}\", a ${company.business_type}.\nRead the incoming email and classify it.\nRules:\n- category: \"lead\" = a person wants to order a service or asks about price;\n  \"support\" = an existing client reports a problem;\n  \"spam\" = ads, newsletters, scams; \"other\" = everything else.\n- urgency: \"high\" if they mention a deadline within 7 days or say urgent, otherwise \"medium\" or \"low\".\n- summary: one short sentence in ${config.language.summary}.\n- client_name: the sender's name if you can find it, otherwise \"\".\n- budget: the amount of money they mention, otherwise \"\".\n- reply_draft: only for \"lead\". A polite short reply (3-5 sentences) ${replyLanguage}.\n  Thank them, ask 1-2 clarifying questions, sign as \"${company.reply_signature}\". For other categories return \"\".\n\nEMAIL\nFrom: ${fromName} <${fromEmail}>\nSubject: ${subject}\nBody:\n${body}`;\n\n// 4. Request body for the Gemini API: strict JSON answer by schema (structured output).\nconst geminiBody = {\n  contents: [{ role: 'user', parts: [{ text: prompt }] }],\n  generationConfig: {\n    temperature: config.llm.temperature,\n    responseMimeType: 'application/json',\n    responseSchema: {\n      type: 'OBJECT',\n      properties: {\n        category: { type: 'STRING', enum: ['lead', 'support', 'spam', 'other'] },\n        urgency: { type: 'STRING', enum: ['low', 'medium', 'high'] },\n        summary: { type: 'STRING' },\n        client_name: { type: 'STRING' },\n        budget: { type: 'STRING' },\n        reply_draft: { type: 'STRING' },\n      },\n      required: ['category', 'urgency', 'summary', 'client_name', 'budget', 'reply_draft'],\n    },\n  },\n};\n\nreturn {\n  json: {\n    thread_id: mail.threadId || '',\n    received_at: mail.date ? new Date(mail.date).toISOString() : new Date().toISOString(),\n    from_name: fromName,\n    from_email: fromEmail,\n    subject: subject,\n    gemini_url: `${config.llm.base_url}/models/${config.llm.model}:generateContent`,\n    timeout_ms: config.llm.timeout_seconds * 1000,\n    gemini_body: geminiBody,\n  },\n};"
+      },
+      "id": "c0000000-0000-4000-8000-000000000004",
+      "name": "Prepare email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ]
+    },
+    {
+      "parameters": {
         "method": "POST",
-        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "url": "={{ $json.gemini_url }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.gemini_body) }}",
-        "options": {}
+        "options": {
+          "timeout": "={{ $json.timeout_ms }}"
+        }
       },
-      "id": "a0000000-0000-4000-8000-000000000003",
+      "id": "c0000000-0000-4000-8000-000000000005",
       "name": "Gemini",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        440,
+        880,
         0
       ],
       "retryOnFail": true,
@@ -84,14 +115,14 @@
     {
       "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "// Данные письма берём из ноды \"Prepare email\" (её выход связан с этим элементом)\nconst email = $('Prepare email').item.json;\n\n// Ответ Gemini лежит в candidates[0].content.parts[0].text как строка JSON\nlet ai;\ntry {\n  const text = $json.candidates[0].content.parts[0].text;\n  ai = JSON.parse(text);\n} catch (error) {\n  // Если модель ответила не по формату, не роняем весь процесс, а помечаем строку\n  ai = { category: 'error', urgency: '', summary: 'Could not read AI answer', client_name: '', budget: '', reply_draft: '' };\n}\n\n// Имена полей = названия столбцов в Google-таблице (буква в букву)\nreturn {\n  json: {\n    received_at: email.received_at,\n    from_name: ai.client_name || email.from_name,\n    from_email: email.from_email,\n    subject: email.subject,\n    category: ai.category,\n    urgency: ai.urgency,\n    summary: ai.summary,\n    budget: ai.budget,\n    reply_draft: ai.reply_draft,\n    status: 'new'\n  }\n};"
+        "jsCode": "// Parse AI answer\n// Input: Gemini API response. Output: one row for Google Sheets.\n\n// Email fields come from \"Prepare email\" (paired with this item).\nconst email = $('Prepare email').item.json;\n\n// The answer is a JSON string in candidates[0].content.parts[0].text.\nlet ai;\ntry {\n  const text = $json.candidates[0].content.parts[0].text;\n  ai = JSON.parse(text);\n} catch (error) {\n  // A broken AI answer must not stop the whole workflow: mark the row instead.\n  ai = { category: 'error', urgency: '', summary: 'Could not read AI answer', client_name: '', budget: '', reply_draft: '' };\n}\n\n// Field names = column names in Google Sheets (must match exactly).\nreturn {\n  json: {\n    received_at: email.received_at,\n    from_name: ai.client_name || email.from_name,\n    from_email: email.from_email,\n    subject: email.subject,\n    category: ai.category,\n    urgency: ai.urgency,\n    summary: ai.summary,\n    budget: ai.budget,\n    reply_draft: ai.reply_draft,\n    status: 'new',\n  },\n};"
       },
-      "id": "a0000000-0000-4000-8000-000000000004",
+      "id": "c0000000-0000-4000-8000-000000000006",
       "name": "Parse AI answer",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        660,
+        1100,
         0
       ]
     },
@@ -116,12 +147,12 @@
         },
         "options": {}
       },
-      "id": "a0000000-0000-4000-8000-000000000005",
+      "id": "c0000000-0000-4000-8000-000000000007",
       "name": "Save to Google Sheets",
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.5,
       "position": [
-        880,
+        1320,
         0
       ]
     },
@@ -135,7 +166,7 @@
           },
           "conditions": [
             {
-              "id": "b0000000-0000-4000-8000-000000000001",
+              "id": "c0000000-0000-4000-8000-000000000099",
               "leftValue": "={{ $('Parse AI answer').item.json.category }}",
               "rightValue": "lead",
               "operator": {
@@ -148,12 +179,12 @@
         },
         "options": {}
       },
-      "id": "a0000000-0000-4000-8000-000000000006",
+      "id": "c0000000-0000-4000-8000-000000000008",
       "name": "Is it a lead?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        1100,
+        1540,
         0
       ]
     },
@@ -168,18 +199,40 @@
           "sendTo": "={{ $('Parse AI answer').item.json.from_email }}"
         }
       },
-      "id": "a0000000-0000-4000-8000-000000000007",
+      "id": "c0000000-0000-4000-8000-000000000009",
       "name": "Create reply draft",
       "type": "n8n-nodes-base.gmail",
       "typeVersion": 2.1,
       "position": [
-        1320,
+        1760,
         -100
       ]
     }
   ],
   "connections": {
     "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load config": {
+      "main": [
+        [
+          {
+            "node": "Parse config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse config": {
       "main": [
         [
           {
