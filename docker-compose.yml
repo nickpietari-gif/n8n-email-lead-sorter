@@ -1,0 +1,26 @@
+# Runs n8n for this project.
+# Usage (from the repository folder): docker compose up -d
+services:
+  n8n:
+    # Pin the exact version you tested with. Never use "latest" here:
+    # an automatic upgrade can break workflows without warning.
+    image: docker.n8n.io/n8nio/n8n:3.5.6
+    container_name: n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=Asia/Yerevan
+      - TZ=Asia/Yerevan
+      # n8n nodes may read files only from this folder
+      - N8N_RESTRICT_FILE_ACCESS_TO=/home/node/.n8n-files
+    volumes:
+      # n8n data: workflows, credentials, execution history
+      - n8n_data:/home/node/.n8n
+      # Project config, read-only for n8n
+      - ./config:/home/node/.n8n-files/config:ro
+
+volumes:
+  n8n_data:
+    # The volume already exists (created earlier with "docker run"), reuse it
+    external: true
